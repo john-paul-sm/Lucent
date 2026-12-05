@@ -1,0 +1,33 @@
+name: test-build
+# Fork-only test build: an unsigned NSIS installer uploaded as a workflow artifact.
+# No release is published and no updater signing key is needed.
+on:
+  push:
+    branches: ["fix/**"]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+        with: { workspaces: src-tauri }
+      # The local build cache path (C:/BuildCache) is for the dev machine only.
+      - run: Remove-Item -Recurse -Force .cargo
+      - run: npm ci
+      - name: Unit tests (window manager)
+        working-directory: src-tauri
+        run: cargo test --lib window_manager
+      - name: Build installer
+        # Merged over tauri.conf.json: no updater artifacts, so no signing key is needed.
+        run: npx tauri build --bundles nsis --config src-tauri/tauri.test-build.conf.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lucent-fix-installer
+          path: src-tauri/target/release/bundle/nsis/*-setup.exe
+          if-no-files-found: error
