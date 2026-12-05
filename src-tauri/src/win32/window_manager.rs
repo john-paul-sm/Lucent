@@ -643,11 +643,12 @@ static HIT_THREAD_STARTED: AtomicBool = AtomicBool::new(false);
 pub fn set_hit_regions(window: WebviewWindow, rects: Vec<HitRect>, capture_all: bool, hold: bool, css_width: f64) {
     let label = window.label().to_string();
     let hwnd = window.hwnd().map(|h| h.0 as isize).unwrap_or(0);
-    // A flyout / menu just opened: give it the whole window now, not on the next hit-test tick (up to 100 ms of
-    // a clipped card).
-    let mut unshape = 0;
+    // A flyout / menu just opened: reshape now, not on the next hit-test tick (up to 100 ms of a clipped card).
+    // A flyout gets its own bounds (`held_shape`); a capture (drag, context menu) gets the whole window.
+    let mut reshape: Option<(isize, Option<RECT>)> = None;
     {
         let mut map = HIT_REGIONS.lock();
+        let dock = is_dock_label(&label);
         match map.get_mut(&label) {
             Some(entry) => {
                 entry.rects = rects;
@@ -659,9 +660,12 @@ pub fn set_hit_regions(window: WebviewWindow, rects: Vec<HitRect>, capture_all: 
                 }
                 if hold || capture_all {
                     entry.held_at = Some(Instant::now());
-                    if entry.shape.is_some_and(|s| s.is_some()) {
-                        entry.shape = Some(None);
-                        unshape = entry.hwnd;
+                    if dock && entry.hwnd != 0 && entry.shape.is_some() {
+                        let wanted = window_shape_for(entry, true);
+                        if entry.shape != Some(wanted) {
+                            entry.shape = Some(wanted);
+                            reshape = Some((entry.hwnd, wanted));
+                        }
                     }
                 }
             }
@@ -671,8 +675,48 @@ pub fn set_hit_regions(window: WebviewWindow, rects: Vec<HitRect>, capture_all: 
             }
         }
     }
-    if unshape != 0 {
-        set_window_shape(HWND(unshape as *mut core::ffi::c_void), None);
+    if let Some((hwnd, shape)) = reshape {
+        set_window_shape(HWND(hwnd as *mut core::ffi::c_void), shape);
+    }
+}
+
+/// CSS px kept around the dock's interactive rects while a flyout / preview holds it open. Smaller than
+/// `SHAPE_MARGIN`: it only has to cover the card's shadow and its open motion (6 px rise, 97 % scale), and it
+/// keeps the top of the empty popover space clipped. Exposing that space at once showed a stale compositor
+/// frame there for one frame (a full-width bright band) before WebView2 painted the flyout.
+const HOLD_SHAPE_MARGIN: f64 = 48.0;
+
+/// The region a dock window should have now (`None` = whole window). Idle: its rects grown by `SHAPE_MARGIN`.
+/// Open for a flyout (`open`, not a capture): its rects grown by `HOLD_SHAPE_MARGIN`, never smaller than the
+/// region already applied in this open period, so a closing card keeps its room through `SHAPE_LINGER`. Once the
+/// whole window was given (a capture), it stays whole until the open period ends.
+fn window_shape_for(entry: &HitEntry, open: bool) -> Option<RECT> {
+    if entry.capture_all {
+        return None;
+    }
+    let (Some((origin, scale)), Some(window)) = (client_mapping(entry.hwnd, entry.css_width), hwnd_rect(entry.hwnd)) else {
+        return None;
+    };
+    let rects: Vec<RECT> = entry.rects.iter().map(|r| screen_rect(r, origin, scale)).collect();
+    if !open {
+        return dock_shape(&rects, window, (SHAPE_MARGIN * scale).round() as i32);
+    }
+    let fresh = dock_shape(&rects, window, (HOLD_SHAPE_MARGIN * scale).round() as i32);
+    held_shape(entry.shape, fresh)
+}
+
+/// Pure part of `window_shape_for` while open: `previous` is the region last applied (`Some(None)` = whole
+/// window, `None` = never set), `fresh` the bounds of the current rects. The region only grows while open.
+fn held_shape(previous: Option<Option<RECT>>, fresh: Option<RECT>) -> Option<RECT> {
+    match (previous, fresh) {
+        (Some(None), _) | (_, None) => None,
+        (Some(Some(prev)), Some(r)) => Some(RECT {
+            left: prev.left.min(r.left),
+            top: prev.top.min(r.top),
+            right: prev.right.max(r.right),
+            bottom: prev.bottom.max(r.bottom),
+        }),
+        (None, Some(r)) => Some(r),
     }
 }
 
@@ -770,10 +814,7 @@ fn hit_test_tick() -> bool {
                     entry.held_at = Some(now);
                 }
                 let open = entry.held_at.is_some_and(|t| now.duration_since(t) < SHAPE_LINGER);
-                let wanted = match (open, mapping, hwnd_rect(entry.hwnd)) {
-                    (false, Some((_, scale)), Some(window)) => dock_shape(&rects, window, (SHAPE_MARGIN * scale).round() as i32),
-                    _ => None,
-                };
+                let wanted = window_shape_for(entry, open);
                 if entry.shape != Some(wanted) {
                     entry.shape = Some(wanted);
                     reshape = Some(wanted);
@@ -1899,6 +1940,23 @@ mod tests {
         let side = [RECT { left: 2480, top: 400, right: 2540, bottom: 1000 }];
         assert!(in_edge_gap(POINT { x: 2550, y: 700 }, &side, monitor, DockEdge::Right));
         assert!(!in_edge_gap(POINT { x: 2550, y: 1100 }, &side, monitor, DockEdge::Right));
+    }
+
+    #[test]
+    fn a_held_dock_window_grows_to_its_flyout_and_keeps_it_while_open() {
+        let r = |left, top, right, bottom| RECT { left, top, right, bottom };
+        let idle = r(700, 400, 1760, 528);
+        let flyout = r(1500, 60, 1900, 528);
+        // A flyout opens: the idle cut grows to cover it, the window's top rows stay clipped.
+        assert_eq!(held_shape(Some(Some(idle)), Some(flyout)), Some(r(700, 60, 1900, 528)));
+        // The card unregisters while it plays its exit: the region does not shrink until the open period ends.
+        let grown = r(700, 60, 1900, 528);
+        assert_eq!(held_shape(Some(Some(grown)), Some(idle)), Some(grown));
+        // A capture gave the whole window: it stays whole.
+        assert_eq!(held_shape(Some(None), Some(flyout)), None);
+        // Nothing registered: whole window, as `dock_shape` answers.
+        assert_eq!(held_shape(Some(Some(idle)), None), None);
+        assert_eq!(held_shape(None, Some(flyout)), Some(flyout));
     }
 
     #[test]
